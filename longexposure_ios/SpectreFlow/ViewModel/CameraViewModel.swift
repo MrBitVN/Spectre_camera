@@ -19,6 +19,31 @@ public enum CaptureState {
     case error
 }
 
+private final class FrameGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var inFlight = false
+
+    func canAccept() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !inFlight
+    }
+
+    func tryAcquire() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if inFlight { return false }
+        inFlight = true
+        return true
+    }
+
+    func release() {
+        lock.lock()
+        inFlight = false
+        lock.unlock()
+    }
+}
+
 private actor CaptureFrameProcessor {
     private let blenderEngine = FrameBlenderEngine()
     private let videoWriter = CompanionVideoWriter()
@@ -111,8 +136,7 @@ public final class CameraViewModel: ObservableObject {
     @Published public var exposureCompensation: Float = 0.0
     @Published public var lastSavedThumbnail: UIImage? = nil
 
-    private let frameGateLock = NSLock()
-    private var isFrameInFlight = false
+    private nonisolated let frameGate = FrameGate()
     private var inFlightFrameTask: Task<Void, Never>? = nil
     private var effectiveModeAtCapture: LongExposureMode = .motionBlur
     private var hapticFeedback = UIImpactFeedbackGenerator(style: .medium)
@@ -138,10 +162,7 @@ public final class CameraViewModel: ObservableObject {
 
     private func setupSubscriptions() {
         cameraService.canAcceptFrame = { [weak self] in
-            guard let self = self else { return false }
-            self.frameGateLock.lock()
-            defer { self.frameGateLock.unlock() }
-            return !self.isFrameInFlight
+            self?.frameGate.canAccept() ?? false
         }
 
         cameraService.onFrameCaptured = { [weak self] image, pixelBuffer in
@@ -257,9 +278,7 @@ public final class CameraViewModel: ObservableObject {
         hintMessage = nil
         burstKeyframes.removeAll()
 
-        frameGateLock.lock()
-        isFrameInFlight = false
-        frameGateLock.unlock()
+        frameGate.release()
 
         effectiveModeAtCapture = (selectedMode == .auto) ? detectedMode : selectedMode
 
@@ -300,9 +319,7 @@ public final class CameraViewModel: ObservableObject {
     private func cleanupCapture() {
         inFlightFrameTask?.cancel()
         inFlightFrameTask = nil
-        frameGateLock.lock()
-        isFrameInFlight = false
-        frameGateLock.unlock()
+        frameGate.release()
         burstKeyframes.removeAll()
         Task {
             await frameProcessor.reset()
@@ -314,20 +331,12 @@ public final class CameraViewModel: ObservableObject {
     }
 
     nonisolated private func enqueueCapturedFrame(image: UIImage, pixelBuffer: CVPixelBuffer) {
-        frameGateLock.lock()
-        if isFrameInFlight {
-            frameGateLock.unlock()
-            return
-        }
-        isFrameInFlight = true
-        frameGateLock.unlock()
+        guard frameGate.tryAcquire() else { return }
 
         let task = Task.detached(priority: .userInitiated) { [weak self] in
             guard let self = self else { return }
             defer {
-                self.frameGateLock.lock()
-                self.isFrameInFlight = false
-                self.frameGateLock.unlock()
+                self.frameGate.release()
             }
 
             let (state, mode, saveVideo, isTripod) = await MainActor.run {
