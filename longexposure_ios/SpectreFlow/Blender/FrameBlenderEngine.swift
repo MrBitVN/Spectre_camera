@@ -141,8 +141,7 @@ public final class MetalBlenderEngine {
     }
 
     public func addFrame(cgImage: CGImage) -> Int {
-        guard let commandBuffer = commandQueue.makeCommandBuffer(),
-              let encoder = commandBuffer.makeComputeCommandEncoder() else {
+        guard let commandBuffer = commandQueue.makeCommandBuffer() else {
             return frameCount
         }
 
@@ -185,7 +184,9 @@ public final class MetalBlenderEngine {
         )
 
         if mode == .motionBlur || mode == .auto {
-            guard let pipeline = meanAccumulatePipeline, let accBuf = accumulatorBuffer else { return frameCount }
+            guard let pipeline = meanAccumulatePipeline,
+                  let accBuf = accumulatorBuffer,
+                  let encoder = commandBuffer.makeComputeCommandEncoder() else { return frameCount }
             encoder.setComputePipelineState(pipeline)
             encoder.setTexture(inputTexture, index: 0)
             encoder.setBuffer(accBuf, offset: 0, index: 0)
@@ -217,6 +218,7 @@ public final class MetalBlenderEngine {
             let sourceTex = isUsingTextureAAsInput ? texA : texB
             let destTex = isUsingTextureAAsInput ? texB : texA
 
+            guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return frameCount }
             encoder.setComputePipelineState(pipeline)
             encoder.setTexture(inputTexture, index: 0)
             encoder.setTexture(sourceTex, index: 1)

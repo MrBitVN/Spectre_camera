@@ -49,8 +49,20 @@ private actor CaptureFrameProcessor {
     private let videoWriter = CompanionVideoWriter()
     private var frameAligner: FrameAligner?
     private var hasInitializedBurst = false
+    private var currentGeneration = 0
 
     func reset() async {
+        currentGeneration += 1
+        videoWriter.cancel()
+        frameAligner?.reset()
+        frameAligner = nil
+        hasInitializedBurst = false
+        await blenderEngine.reset()
+    }
+
+    func beginBurst(generation: Int) async {
+        guard generation > currentGeneration else { return }
+        currentGeneration = generation
         videoWriter.cancel()
         frameAligner?.reset()
         frameAligner = nil
@@ -59,12 +71,18 @@ private actor CaptureFrameProcessor {
     }
 
     func processFrame(
+        generation: Int,
         image: UIImage,
         pixelBuffer: CVPixelBuffer,
         mode: LongExposureMode,
         saveVideo: Bool,
         isTripod: Bool
     ) async -> UIImage? {
+        if generation > currentGeneration {
+            await beginBurst(generation: generation)
+        }
+        guard generation == currentGeneration else { return nil }
+
         let imgWidth = Int(image.size.width)
         let imgHeight = Int(image.size.height)
         guard imgWidth > 0, imgHeight > 0 else { return nil }
@@ -137,6 +155,7 @@ public final class CameraViewModel: ObservableObject {
     @Published public var lastSavedThumbnail: UIImage? = nil
 
     private nonisolated let frameGate = FrameGate()
+    private var burstGeneration: Int = 0
     private var inFlightFrameTask: Task<Void, Never>? = nil
     private var effectiveModeAtCapture: LongExposureMode = .motionBlur
     private var hapticFeedback = UIImpactFeedbackGenerator(style: .medium)
@@ -156,6 +175,13 @@ public final class CameraViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] thumb in
                 self?.lastSavedThumbnail = thumb
+            }
+            .store(in: &cancellables)
+
+        cameraService.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
             }
             .store(in: &cancellables)
     }
@@ -274,6 +300,8 @@ public final class CameraViewModel: ObservableObject {
         }
 
         captureState = .capturing
+        burstGeneration += 1
+        let gen = burstGeneration
         triggerHaptic()
         hintMessage = nil
         burstKeyframes.removeAll()
@@ -283,7 +311,7 @@ public final class CameraViewModel: ObservableObject {
         effectiveModeAtCapture = (selectedMode == .auto) ? detectedMode : selectedMode
 
         Task {
-            await frameProcessor.reset()
+            await frameProcessor.beginBurst(generation: gen)
         }
 
         cameraService.startBurst(maxDurationSeconds: selectedDuration.rawValue)
@@ -339,9 +367,10 @@ public final class CameraViewModel: ObservableObject {
                 self.frameGate.release()
             }
 
-            let (state, mode, saveVideo, isTripod) = await MainActor.run {
+            let (state, gen, mode, saveVideo, isTripod) = await MainActor.run {
                 (
                     self.captureState,
+                    self.burstGeneration,
                     self.effectiveModeAtCapture,
                     self.settings.saveCompanionVideo,
                     self.stabilityDetector.stabilityState == .stable
@@ -350,6 +379,7 @@ public final class CameraViewModel: ObservableObject {
             guard state == .capturing else { return }
 
             if let blendedFrame = await self.frameProcessor.processFrame(
+                generation: gen,
                 image: image,
                 pixelBuffer: pixelBuffer,
                 mode: mode,
