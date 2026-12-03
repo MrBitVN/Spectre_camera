@@ -23,7 +23,10 @@ public final class CameraService: NSObject, ObservableObject, AVCaptureVideoData
     public var onFrameCaptured: ((UIImage, CVPixelBuffer) -> Void)?
     public var onPreviewPixelBuffer: ((CVPixelBuffer) -> Void)?
     public var onBurstComplete: (() -> Void)?
+    public var canAcceptFrame: (() -> Bool)?
 
+    private let captureLock = NSLock()
+    private var _isCapturingUnsafe: Bool = false
     private var burstTimer: Timer?
     private var targetDurationSeconds: Int = 3
     private var elapsedMilliseconds: Int = 0
@@ -178,7 +181,13 @@ public final class CameraService: NSObject, ObservableObject, AVCaptureVideoData
     }
 
     public func startBurst(maxDurationSeconds: Int) {
-        guard !isCapturing else { return }
+        captureLock.lock()
+        if _isCapturingUnsafe {
+            captureLock.unlock()
+            return
+        }
+        _isCapturingUnsafe = true
+        captureLock.unlock()
 
         lockCameraParameters()
 
@@ -191,8 +200,14 @@ public final class CameraService: NSObject, ObservableObject, AVCaptureVideoData
         let startTime = CACurrentMediaTime()
 
         DispatchQueue.main.async {
-            self.burstTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] timer in
-                guard let self = self, self.isCapturing else { return }
+            self.burstTimer?.invalidate()
+            self.burstTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+                guard let self = self else { return }
+                self.captureLock.lock()
+                let active = self._isCapturingUnsafe
+                self.captureLock.unlock()
+                guard active else { return }
+
                 let elapsedSec = Float(CACurrentMediaTime() - startTime)
                 self.elapsedMilliseconds = Int(elapsedSec * 1000)
                 self.elapsedSeconds = elapsedSec
@@ -201,20 +216,29 @@ public final class CameraService: NSObject, ObservableObject, AVCaptureVideoData
                 self.captureProgress = min(1.0, Float(self.elapsedMilliseconds) / totalMs)
 
                 if self.elapsedMilliseconds >= self.targetDurationSeconds * 1000 {
-                    _ = self.stopBurst()
-                    self.onBurstComplete?()
+                    if self.stopBurst() != nil {
+                        self.onBurstComplete?()
+                    }
                 }
             }
         }
     }
 
     @discardableResult
-    public func stopBurst() -> Int {
-        guard isCapturing else { return 0 }
-        isCapturing = false
+    public func stopBurst() -> Int? {
+        captureLock.lock()
+        guard _isCapturingUnsafe else {
+            captureLock.unlock()
+            return nil
+        }
+        _isCapturingUnsafe = false
+        captureLock.unlock()
 
-        burstTimer?.invalidate()
-        burstTimer = nil
+        DispatchQueue.main.async {
+            self.isCapturing = false
+            self.burstTimer?.invalidate()
+            self.burstTimer = nil
+        }
         unlockCameraParameters()
 
         let elapsed = elapsedMilliseconds
@@ -222,57 +246,69 @@ public final class CameraService: NSObject, ObservableObject, AVCaptureVideoData
     }
 
     public func cancelBurst() {
-        guard isCapturing else { return }
-        isCapturing = false
+        captureLock.lock()
+        guard _isCapturingUnsafe else {
+            captureLock.unlock()
+            return
+        }
+        _isCapturingUnsafe = false
+        captureLock.unlock()
 
-        burstTimer?.invalidate()
-        burstTimer = nil
+        DispatchQueue.main.async {
+            self.isCapturing = false
+            self.burstTimer?.invalidate()
+            self.burstTimer = nil
+            self.elapsedSeconds = 0.0
+            self.captureProgress = 0.0
+        }
         unlockCameraParameters()
         elapsedMilliseconds = 0
-        elapsedSeconds = 0.0
-        captureProgress = 0.0
     }
 
     // MARK: - Hardware Sensor Locking
     private func lockCameraParameters() {
-        guard let device = videoDevice else { return }
-        do {
-            try device.lockForConfiguration()
+        sessionQueue.async { [weak self] in
+            guard let device = self?.videoDevice else { return }
+            do {
+                try device.lockForConfiguration()
 
-            if device.isFocusModeSupported(.locked) {
-                device.focusMode = .locked
-            }
-            if device.isExposureModeSupported(.locked) {
-                device.exposureMode = .locked
-            }
-            if device.isWhiteBalanceModeSupported(.locked) {
-                device.whiteBalanceMode = .locked
-            }
+                if device.isFocusModeSupported(.locked) {
+                    device.focusMode = .locked
+                }
+                if device.isExposureModeSupported(.locked) {
+                    device.exposureMode = .locked
+                }
+                if device.isWhiteBalanceModeSupported(.locked) {
+                    device.whiteBalanceMode = .locked
+                }
 
-            device.unlockForConfiguration()
-        } catch {
-            print("Failed to lock camera configuration: \(error)")
+                device.unlockForConfiguration()
+            } catch {
+                print("Failed to lock camera configuration: \(error)")
+            }
         }
     }
 
     private func unlockCameraParameters() {
-        guard let device = videoDevice else { return }
-        do {
-            try device.lockForConfiguration()
+        sessionQueue.async { [weak self] in
+            guard let device = self?.videoDevice else { return }
+            do {
+                try device.lockForConfiguration()
 
-            if device.isFocusModeSupported(.continuousAutoFocus) {
-                device.focusMode = .continuousAutoFocus
-            }
-            if device.isExposureModeSupported(.continuousAutoExposure) {
-                device.exposureMode = .continuousAutoExposure
-            }
-            if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
-                device.whiteBalanceMode = .continuousAutoWhiteBalance
-            }
+                if device.isFocusModeSupported(.continuousAutoFocus) {
+                    device.focusMode = .continuousAutoFocus
+                }
+                if device.isExposureModeSupported(.continuousAutoExposure) {
+                    device.exposureMode = .continuousAutoExposure
+                }
+                if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                    device.whiteBalanceMode = .continuousAutoWhiteBalance
+                }
 
-            device.unlockForConfiguration()
-        } catch {
-            print("Failed to restore camera configuration: \(error)")
+                device.unlockForConfiguration()
+            } catch {
+                print("Failed to restore camera configuration: \(error)")
+            }
         }
     }
 
@@ -284,8 +320,12 @@ public final class CameraService: NSObject, ObservableObject, AVCaptureVideoData
     ) {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
+        captureLock.lock()
+        let capturing = _isCapturingUnsafe
+        captureLock.unlock()
+
         // Send preview buffer to auto scene detector if idle
-        if !isCapturing {
+        if !capturing {
             let now = CACurrentMediaTime()
             if now - lastPreviewAnalysisTime > 0.35 {
                 lastPreviewAnalysisTime = now
@@ -294,11 +334,17 @@ public final class CameraService: NSObject, ObservableObject, AVCaptureVideoData
             return
         }
 
-        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-        guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent) else { return }
+        // Backpressure: skip allocating CGImage if the previous frame is still processing
+        if let canAccept = canAcceptFrame, !canAccept() {
+            return
+        }
 
-        let image = UIImage(cgImage: cgImage)
-        onFrameCaptured?(image, pixelBuffer)
+        autoreleasepool {
+            let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+            guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent) else { return }
+            let image = UIImage(cgImage: cgImage)
+            onFrameCaptured?(image, pixelBuffer)
+        }
     }
 
     public func stopSession() {

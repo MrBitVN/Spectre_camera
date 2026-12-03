@@ -18,6 +18,7 @@ public final class MetalBlenderEngine {
     private var lightTrailsTextureA: MTLTexture?
     private var lightTrailsTextureB: MTLTexture?
     private var isUsingTextureAAsInput = true
+    private var scratchBytes: [UInt32]
 
     public private(set) var frameCount: Int = 0
     public let width: Int
@@ -25,7 +26,8 @@ public final class MetalBlenderEngine {
     public let mode: LongExposureMode
 
     public init?(width: Int, height: Int, mode: LongExposureMode) {
-        guard let mtlDevice = MTLCreateSystemDefaultDevice(),
+        guard width > 0, height > 0,
+              let mtlDevice = MTLCreateSystemDefaultDevice(),
               let queue = mtlDevice.makeCommandQueue() else {
             return nil
         }
@@ -34,6 +36,7 @@ public final class MetalBlenderEngine {
         self.width = width
         self.height = height
         self.mode = mode
+        self.scratchBytes = [UInt32](repeating: 0, count: width * height)
 
         // Metal compute shader source
         let metalSource = """
@@ -154,11 +157,10 @@ public final class MetalBlenderEngine {
             return frameCount
         }
 
-        var rawBytes = [UInt32](repeating: 0, count: width * height)
         let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
         guard let ctx = CGContext(
-            data: &rawBytes,
+            data: &scratchBytes,
             width: width,
             height: height,
             bitsPerComponent: 8,
@@ -171,7 +173,7 @@ public final class MetalBlenderEngine {
         inputTexture.replace(
             region: MTLRegionMake2D(0, 0, width, height),
             mipmapLevel: 0,
-            withBytes: rawBytes,
+            withBytes: scratchBytes,
             bytesPerRow: width * 4
         )
 
@@ -445,8 +447,9 @@ public actor FrameBlenderEngine {
 
     // MARK: - Pixel Buffer Utilities
     private func extractRGBA(from cgImage: CGImage) -> [UInt32]? {
-        let width = cgImage.width
-        let height = cgImage.height
+        let width = targetWidth > 0 ? targetWidth : cgImage.width
+        let height = targetHeight > 0 ? targetHeight : cgImage.height
+        guard width > 0, height > 0 else { return nil }
         var pixels = [UInt32](repeating: 0, count: width * height)
         let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue

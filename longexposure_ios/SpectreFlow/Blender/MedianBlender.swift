@@ -20,7 +20,7 @@ public final class MedianBlender {
     }
 
     public func addFrame(rgbaPixels: [UInt32]) {
-        precondition(rgbaPixels.count == pixelCount, "Pixel buffer size does not match dimensions")
+        guard rgbaPixels.count == pixelCount else { return }
         totalObservedFrames += 1
 
         if frameReservoir.count < maxReservoirFrames {

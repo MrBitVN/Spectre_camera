@@ -19,16 +19,76 @@ public enum CaptureState {
     case error
 }
 
+private actor CaptureFrameProcessor {
+    private let blenderEngine = FrameBlenderEngine()
+    private let videoWriter = CompanionVideoWriter()
+    private var frameAligner: FrameAligner?
+    private var hasInitializedBurst = false
+
+    func reset() async {
+        videoWriter.cancel()
+        frameAligner?.reset()
+        frameAligner = nil
+        hasInitializedBurst = false
+        await blenderEngine.reset()
+    }
+
+    func processFrame(
+        image: UIImage,
+        pixelBuffer: CVPixelBuffer,
+        mode: LongExposureMode,
+        saveVideo: Bool,
+        isTripod: Bool
+    ) async -> UIImage? {
+        let imgWidth = Int(image.size.width)
+        let imgHeight = Int(image.size.height)
+        guard imgWidth > 0, imgHeight > 0 else { return nil }
+
+        if !hasInitializedBurst {
+            hasInitializedBurst = true
+            await blenderEngine.start(mode: mode, width: imgWidth, height: imgHeight)
+            frameAligner = FrameAligner(baseWidth: CGFloat(imgWidth), baseHeight: CGFloat(imgHeight))
+
+            if saveVideo {
+                let pbWidth = CVPixelBufferGetWidth(pixelBuffer)
+                let pbHeight = CVPixelBufferGetHeight(pixelBuffer)
+                let tempURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("spectreflow_\(Int(Date().timeIntervalSince1970)).mov")
+                try? videoWriter.startWriting(outputURL: tempURL, width: pbWidth, height: pbHeight)
+            }
+        }
+
+        let alignment = frameAligner?.align(image: image, pixelBuffer: pixelBuffer, isStableTripod: isTripod)
+        let frameToBlend = alignment?.alignedImage ?? image
+
+        _ = await blenderEngine.addFrame(image: frameToBlend)
+
+        if saveVideo {
+            videoWriter.appendPixelBuffer(pixelBuffer)
+        }
+
+        return frameToBlend
+    }
+
+    func finalize(saveVideo: Bool) async -> (image: UIImage?, videoURL: URL?) {
+        let crop = frameAligner?.cropBounds
+        let finalImage = await blenderEngine.finalizeResult(cropBounds: crop)
+        var videoURL: URL? = nil
+        if saveVideo {
+            videoURL = await videoWriter.finishWriting()
+        }
+        return (finalImage, videoURL)
+    }
+}
+
 @MainActor
 public final class CameraViewModel: ObservableObject {
     public let cameraService = CameraService()
     public let stabilityDetector = MotionStabilityDetector()
     public let proManager = ProSubscriptionManager.shared
     public let photoRepository = PhotoRepository.shared
-    private let blenderEngine = FrameBlenderEngine()
-    private let sceneDetector = HeuristicSceneDetector()
-    private let videoWriter = CompanionVideoWriter()
-    private let frameProcessingQueue = DispatchQueue(label: "com.spectreflow.frameProcessingQueue", qos: .userInitiated)
+    private let frameProcessor = CaptureFrameProcessor()
+    private nonisolated let sceneDetector = HeuristicSceneDetector()
 
     public private(set) var captureState: CaptureState = .idle
     @Published public var screenState: ScreenState = .camera
@@ -51,8 +111,9 @@ public final class CameraViewModel: ObservableObject {
     @Published public var exposureCompensation: Float = 0.0
     @Published public var lastSavedThumbnail: UIImage? = nil
 
-    private var frameAligner: FrameAligner?
-    private var isFirstFrame = true
+    private let frameGateLock = NSLock()
+    private var isFrameInFlight = false
+    private var inFlightFrameTask: Task<Void, Never>? = nil
     private var effectiveModeAtCapture: LongExposureMode = .motionBlur
     private var hapticFeedback = UIImpactFeedbackGenerator(style: .medium)
     private var cancellables = Set<AnyCancellable>()
@@ -76,15 +137,24 @@ public final class CameraViewModel: ObservableObject {
     }
 
     private func setupSubscriptions() {
+        cameraService.canAcceptFrame = { [weak self] in
+            guard let self = self else { return false }
+            self.frameGateLock.lock()
+            defer { self.frameGateLock.unlock() }
+            return !self.isFrameInFlight
+        }
+
         cameraService.onFrameCaptured = { [weak self] image, pixelBuffer in
-            Task { @MainActor in
-                self?.handleCapturedFrame(image: image, pixelBuffer: pixelBuffer)
-            }
+            self?.enqueueCapturedFrame(image: image, pixelBuffer: pixelBuffer)
         }
 
         cameraService.onPreviewPixelBuffer = { [weak self] pixelBuffer in
-            Task { @MainActor in
-                self?.handlePreviewPixelBuffer(pixelBuffer)
+            let stats = self?.sceneDetector.analyzePixelBuffer(pixelBuffer)
+            guard let stats = stats, let mode = self?.sceneDetector.classifyScene(stats: stats) else { return }
+            Task { @MainActor [weak self] in
+                if self?.detectedMode != mode {
+                    self?.detectedMode = mode
+                }
             }
         }
 
@@ -184,15 +254,17 @@ public final class CameraViewModel: ObservableObject {
 
         captureState = .capturing
         triggerHaptic()
-        isFirstFrame = true
-        frameAligner = nil
         hintMessage = nil
         burstKeyframes.removeAll()
+
+        frameGateLock.lock()
+        isFrameInFlight = false
+        frameGateLock.unlock()
 
         effectiveModeAtCapture = (selectedMode == .auto) ? detectedMode : selectedMode
 
         Task {
-            await blenderEngine.reset()
+            await frameProcessor.reset()
         }
 
         cameraService.startBurst(maxDurationSeconds: selectedDuration.rawValue)
@@ -200,13 +272,12 @@ public final class CameraViewModel: ObservableObject {
 
     public func shutterReleased() {
         guard captureState == .capturing else { return }
-        captureState = .processing
+        guard let elapsedMs = cameraService.stopBurst() else { return }
 
-        let elapsedMs = cameraService.stopBurst()
         if elapsedMs < 1000 {
             // Held less than minimum 1 second -> discard
-            cleanupCapture()
             captureState = .idle
+            cleanupCapture()
             screenState = .camera
             hintMessage = NSLocalizedString("hint_hold_longer", comment: "")
         } else {
@@ -221,19 +292,20 @@ public final class CameraViewModel: ObservableObject {
     public func cancelCapture() {
         guard captureState == .capturing || captureState == .processing else { return }
         cameraService.cancelBurst()
-        cleanupCapture()
         captureState = .idle
+        cleanupCapture()
         screenState = .camera
     }
 
     private func cleanupCapture() {
-        videoWriter.cancel()
+        inFlightFrameTask?.cancel()
+        inFlightFrameTask = nil
+        frameGateLock.lock()
+        isFrameInFlight = false
+        frameGateLock.unlock()
         burstKeyframes.removeAll()
-        frameAligner?.reset()
-        frameAligner = nil
-        isFirstFrame = true
         Task {
-            await blenderEngine.reset()
+            await frameProcessor.reset()
         }
     }
 
@@ -241,66 +313,81 @@ public final class CameraViewModel: ObservableObject {
         hintMessage = nil
     }
 
-    private func handleCapturedFrame(image: UIImage, pixelBuffer: CVPixelBuffer) {
-        guard captureState == .capturing else { return }
+    nonisolated private func enqueueCapturedFrame(image: UIImage, pixelBuffer: CVPixelBuffer) {
+        frameGateLock.lock()
+        if isFrameInFlight {
+            frameGateLock.unlock()
+            return
+        }
+        isFrameInFlight = true
+        frameGateLock.unlock()
 
-        frameProcessingQueue.async { [weak self] in
+        let task = Task.detached(priority: .userInitiated) { [weak self] in
             guard let self = self else { return }
-            Task { @MainActor in
-                guard self.captureState == .capturing else { return }
+            defer {
+                self.frameGateLock.lock()
+                self.isFrameInFlight = false
+                self.frameGateLock.unlock()
+            }
 
-                let width = image.size.width
-                let height = image.size.height
+            let (state, mode, saveVideo, isTripod) = await MainActor.run {
+                (
+                    self.captureState,
+                    self.effectiveModeAtCapture,
+                    self.settings.saveCompanionVideo,
+                    self.stabilityDetector.stabilityState == .stable
+                )
+            }
+            guard state == .capturing else { return }
 
-                if self.isFirstFrame {
-                    await self.blenderEngine.start(mode: self.effectiveModeAtCapture, width: Int(width), height: Int(height))
-                    self.frameAligner = FrameAligner(baseWidth: width, baseHeight: height)
-
-                    if self.settings.saveCompanionVideo {
-                        let tempURL = FileManager.default.temporaryDirectory
-                            .appendingPathComponent("spectreflow_\(Int(Date().timeIntervalSince1970)).mov")
-                        try? self.videoWriter.startWriting(outputURL: tempURL, width: Int(width), height: Int(height))
+            if let blendedFrame = await self.frameProcessor.processFrame(
+                image: image,
+                pixelBuffer: pixelBuffer,
+                mode: mode,
+                saveVideo: saveVideo,
+                isTripod: isTripod
+            ) {
+                await MainActor.run { [weak self] in
+                    guard let self = self, self.captureState == .capturing else { return }
+                    if self.burstKeyframes.count < 12 {
+                        self.burstKeyframes.append(blendedFrame)
                     }
-                    self.isFirstFrame = false
-                }
-
-                let isTripod = self.stabilityDetector.stabilityState == .stable
-                let alignment = self.frameAligner?.align(image: image, pixelBuffer: pixelBuffer, isStableTripod: isTripod)
-                let frameToBlend = alignment?.alignedImage ?? image
-
-                _ = await self.blenderEngine.addFrame(image: frameToBlend)
-
-                if self.settings.saveCompanionVideo {
-                    self.videoWriter.appendPixelBuffer(pixelBuffer)
-                }
-
-                if self.burstKeyframes.count < 16 {
-                    self.burstKeyframes.append(frameToBlend)
                 }
             }
+        }
+
+        Task { @MainActor [weak self] in
+            self?.inFlightFrameTask = task
         }
     }
 
     private func handleBurstCompleted() {
+        guard captureState == .capturing else { return }
+        captureState = .processing
         triggerHaptic()
         screenState = .processing
         processingMessage = NSLocalizedString("blending_frames", comment: "")
         processingProgress = 0.5
 
+        let pendingTask = inFlightFrameTask
+        let saveVideo = settings.saveCompanionVideo
+
         Task {
-            let crop = frameAligner?.cropBounds
-            let finalImage = await blenderEngine.finalizeResult(cropBounds: crop)
+            await pendingTask?.value
+            let output = await frameProcessor.finalize(saveVideo: saveVideo)
 
-            var videoURL: URL? = nil
-            if settings.saveCompanionVideo {
-                videoURL = await videoWriter.finishWriting()
+            if let finalImage = output.image {
+                self.companionVideoURL = output.videoURL
+                self.resultImage = finalImage
+                self.processingProgress = 1.0
+                self.screenState = .result
+                self.captureState = .result
+            } else {
+                self.cleanupCapture()
+                self.captureState = .idle
+                self.screenState = .camera
+                self.hintMessage = NSLocalizedString("hint_hold_longer", comment: "")
             }
-
-            self.companionVideoURL = videoURL
-            self.resultImage = finalImage
-            self.processingProgress = 1.0
-            self.screenState = .result
-            self.captureState = .result
         }
     }
 

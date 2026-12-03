@@ -20,7 +20,7 @@ public final class LightTrailsBlender {
     }
 
     public func addFrame(rgbaPixels: [UInt32]) {
-        precondition(rgbaPixels.count == pixelCount, "Pixel buffer size does not match dimensions")
+        guard rgbaPixels.count == pixelCount else { return }
 
         if frameCount == 0 {
             outputPixels = rgbaPixels

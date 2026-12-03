@@ -27,7 +27,7 @@ public final class MeanBlender {
 
     /// Ingests a 32-bit RGBA pixel array.
     public func addFrame(rgbaPixels: [UInt32]) {
-        precondition(rgbaPixels.count == pixelCount, "Pixel buffer size does not match dimensions")
+        guard rgbaPixels.count == pixelCount else { return }
 
         rgbaPixels.withUnsafeBufferPointer { buffer in
             guard let baseAddress = buffer.baseAddress else { return }

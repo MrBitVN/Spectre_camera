@@ -1,0 +1,69 @@
+name: iOS IPA Build v2 (Crash Fix)
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'longexposure_ios/**'
+      - '.github/workflows/ios-ipa-v2.yml'
+  pull_request:
+    branches: [ main, master ]
+    paths:
+      - 'longexposure_ios/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-ipa-v2:
+    name: Build SpectreFlow v2 IPA (Swift + SwiftUI + Metal)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Verify 100% Native Swift & Show Xcode Info
+        run: |
+          if find . -maxdepth 3 \( -name "pubspec.yaml" -o -name "*.dart" \) | grep -q .; then
+            echo "ERROR: Flutter/Dart files detected! This project must remain 100% native Swift/Kotlin."
+            exit 1
+          fi
+          xcodebuild -version
+          xcrun swift --version
+
+      - name: Build & Archive iOS App
+        run: |
+          cd longexposure_ios
+          xcodebuild archive \
+            -project SpectreFlow.xcodeproj \
+            -scheme SpectreFlow \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/SpectreFlow.xcarchive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package into SpectreFlow.ipa
+        run: |
+          cd longexposure_ios
+          rm -rf Payload SpectreFlow.ipa
+          mkdir -p Payload
+          cp -r build/SpectreFlow.xcarchive/Products/Applications/SpectreFlow.app Payload/
+          zip -qr SpectreFlow.ipa Payload
+          rm -rf Payload
+
+      - name: Verify SpectreFlow.ipa Contents
+        run: |
+          cd longexposure_ios
+          ls -lh SpectreFlow.ipa
+          unzip -l SpectreFlow.ipa
+
+      - name: Upload SpectreFlow-v2-iOS-IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SpectreFlow-v2-iOS-IPA
+          path: longexposure_ios/SpectreFlow.ipa
+          if-no-files-found: error
+          retention-days: 30
